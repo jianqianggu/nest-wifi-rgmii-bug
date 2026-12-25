@@ -2,7 +2,7 @@
 
 A **Google Nest Wifi Router (1st-gen H2D, board `MISTRAL`)** in Bridge Mode can be **deterministically wedged in ~13 seconds** into a persistent state where its internal **`QCA8334` switch → `QCS404` CPU (`dwmac-qcom-ethqos`) RGMII RX** path silently drops **90–100% of incoming Ethernet frames containing any of four exact raw byte values: `0x25`, `0x2d`, `0xa5`, `0xad`** — all four combinations of **`RXD[2:0]: 101 → 010`** on the rising→falling RGMII clock edge (`RXD[3]` don't-care), while their edge-reversed counterparts (`0x52`, `0xd2`, `0x5a`, `0xda`) pass normally.
 
-- **Reproduced on latest firmware:** confirmed on both `14150.883.1264` (initial field failure after 6.8 days uptime) and **`14150.883.1377`** (reproduced on demand in 13 seconds with zero reboot).
+- **Reproduced 2-for-2 across two physical units on latest firmware:** confirmed on Unit #1 (`14150.883.1264` initial field failure after 6.8 days uptime + `14150.883.1377` on-demand repro in 13.1 s) and on a **brand-new factory-fresh Unit #2** (`14150.883.1377`, wedged on the **very first 14.5 s run** of `repro.py` with zero reboot).
 - **Exact trigger:** pushing ~1.7 Gbps full-duplex L2 traffic across the `QCA8334` switch between its two RJ45 ports **concurrently** with moderate CPU traffic (`HTTP` + duplex `ICMP`) into the `QCS404` CPU. Running the exact same CPU traffic (plus 86 Mbps UDP) with *no* switch pass-through passes 100% cleanly (`5,000/5,000` ICMP, `450/450` HTTP).
 - **Persistent until cold reboot:** once wedged, the router does **not** reboot and stays persistently broken even after sitting completely idle/cool, and swapping the external LAN/WAN cables does not clear it. Only a ~30-second cold power-cycle restores 0% loss (`3,200/3,200` across all 256 bytes).
 
@@ -11,7 +11,7 @@ A **Google Nest Wifi Router (1st-gen H2D, board `MISTRAL`)** in Bridge Mode can 
 | Field | Value |
 | --- | --- |
 | Model | Google Nest Wifi Router (`H2D`) |
-| Board / Hardware ID | `MISTRAL` (`MISTRAL D2B-A2B-A3Q-I54`) |
+| Board / Hardware ID | `MISTRAL` (`MISTRAL D2B-A2B-A3Q-I54`, 2 distinct units verified) |
 | SoC / Ethernet MAC | Qualcomm `QCS404` (`dwmac-qcom-ethqos`, RGMII) |
 | Ethernet Switch | Qualcomm Atheros `QCA8334` (2 external RJ45 ports + RGMII CPU port) |
 | Mode | Bridge Mode (`system.groupRole: "none"`) |
@@ -63,7 +63,30 @@ Before triggering, baseline health was verified with **3,200 full-MTU (1,518 B) 
 | 5×25s burst stress (no duplex ICMP) | 719/924 Mbps | 219 Mbps | HTTP only (no ICMP flood) | Clean (`10/10` quiet, `120/120` mid-load) |
 | **Control (`PAIR1`, 12.4 s)** | **0 Mbps** | **86 Mbps** | **450/450 HTTP + 5,000/5,000 ICMP** | **Clean (`10/10` all patterns, `up: 286→300 s`)** |
 | **Trigger (`PAIR2`, 13.1 s)** | **859/844 Mbps** | **0 Mbps** | **0/16 HTTP + 8/1,400 ICMP** | **WEDGED persistently (no reboot, `up: 302→672 s+`)** |
+| **Unit #2 first-try (`repro.py`, 14.5 s)** | **839/830 Mbps** | **0 Mbps** | **0/18 HTTP + 7/1,400 ICMP** | **WEDGED persistently on 1st try (no reboot, L2 `220/220` clean)** |
 | Combined all-4 (52 s sustained) | 457/500 Mbps | 65 Mbps | 2/68 HTTP + 9/5,400 ICMP | Hung at ~2 s → **hardware watchdog reboot** at 42 s |
+
+## Multi-Unit Confirmation (2/2 Distinct Units Reproduced)
+
+To rule out a single defective unit, a **brand-new factory-fresh second `H2D` (`MISTRAL D2B-A2B-A3Q-I54`, distinct MAC)** was wired into the exact same cables, updated from factory firmware `12871.24.10` to **`14150.883.1377`**, and placed in Bridge Mode.
+
+- **Clean baseline on Unit #2 (`uptime: 1,949 s`):** `probe.py -c 10 -s 14` passed **10/10 (0% loss)** across all 13 ICMP patterns (`00, 41, 25, 52, 2d, d2, a5, 5a, ad, da, 4b, 35, def`), **4/4 `200 OK`** across all 8 HTTP header cases (including `User-Agent: A`, `X: -`, `X: %`), and **10/10** from Host B on the opposite RJ45 port.
+- **Wedged on the very first run of `repro.py` (`14.5 s`):** `switch_tcp = 839 tx / 830 rx Mbps`, `http = 0 ok / 18 err`, `duplex_icmp = 7/1,400` — nearly identical to Unit #1 (`859/844 Mbps`, `0/16`, `8/1,400`).
+- **Zero reboot, spotless L2 switch pass-through:** Host B's wired link stayed at `1000 Mb/s` with zero carrier changes (`carrier_changes` unchanged), Unit #2's 2.4 GHz and 5 GHz Wi-Fi AP stayed up at 100% signal, and full-MTU (`1,472 B`) L2 switch pass-through across `QCA8334` remained **100.0% lossless** (`120/120` Host A → Host B across `def/00/25/2d/52/ff`; `100/100` Host B → upstream router across `def/00/25/2d/52`).
+
+| Metric (post-trigger, `14150.883.1377`) | Unit #1 (`H2D` / `MISTRAL`) | Unit #2 (`H2D` / `MISTRAL`, brand-new) |
+| --- | --- | --- |
+| Clean baseline before `repro.py` | `3,200/3,200` (1,472 B), `4/4` HTTP | `130/130` (13 patterns), `32/32` HTTP |
+| Trigger burst (`repro.py`) | `13.1 s`, `859/844 Mbps`, `8/1,400` ICMP | `14.5 s`, `839/830 Mbps`, `7/1,400` ICMP |
+| Reboot / RJ45 link drop | None (`uptime` continuous) | None (`carrier_changes` unchanged, Wi-Fi live) |
+| `QCA8334` L2 pass-through (`1,472 B`) | `10/10` (`-p 25`) | **`220/220` (0% loss)** (`def, 00, 25, 2d, 52, ff`) |
+| Poison set `{25, 2d, a5, ad}` (`sz=14`) | **0–2/18** each (`4/72` total, 5.6%) | **`0/38` each (`0/152` total, 0.0%)** |
+| Weak pattern `0x4b` (`sz=14`) | `6/18` (33%) | **`0/38` (0.0%)** |
+| Reversed `{52, d2, 5a, da}` (`sz=14`) | `14–17/18` (78–94%) | `2–3/20` (10–15%) |
+| Benign (`0x41`, `0x53`, `0xff` @ `sz=14`) | `15/18` (`0x00`, 83%) | `8–9/38` (`21–24%`); `1,472 B 0xaa` `3/10`, `0x00` `2/10` |
+| HTTP port 80 (`GET /api/v1/status`) | `4/4` without `-`/`%`, **`0/14`** with `-`/`%` | TCP SYN connects `4/20`, `0/20` HTTP `200 OK` |
+
+Unit #2's even harsher post-wedge loss on benign/reversed frames (~75–85% loss vs ~17% on Unit #1, while `{0x25, 0x2d, 0xa5, 0xad, 0x4b}` drop **`0/190` = 0.0%**) is consistent with normal silicon/board PVT (process/voltage/temperature) margin variation around the same miscalibrated RGMII RX clock-delay state: Unit #2's slipped sampling edge clips not only the worst-case `RXD[2:0]: 101 → 010` odd-mode crosstalk transitions, but also additional transitions present in the router's own Ethernet/IP headers (`0xf8`, `0x93`, `0xd0`, `0xc0` all measured `0/20` repeated at `sz=14`).
 
 ## Exact Failure Signature (Reproduced Live on `14150.883.1377`)
 
