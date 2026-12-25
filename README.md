@@ -1,10 +1,10 @@
-# Google Nest Wifi (H2D / MISTRAL): Unidirectional RGMII RX Byte-Pattern Packet Drops
+# Google Nest Wifi (H2D / MISTRAL): Reproducible Unidirectional RGMII RX Byte-Pattern Packet Corruption
 
-My Google Nest Wifi Router (1st-gen H2D, board `MISTRAL`) running in Bridge Mode stopped passing normal traffic after ~6.8 days of uptime. Instead of losing link or dropping packets randomly, its Ethernet ingress was silently dropping **100% of frames containing specific raw byte values** (`0x25`, `0x2d`, `0x35`, `0xa5`), while passing full 1,518-byte frames filled with `0x00` or `0x41`.
+A **Google Nest Wifi Router (1st-gen H2D, board `MISTRAL`)** in Bridge Mode can be **deterministically wedged in ~13 seconds** into a persistent state where its internal **`QCA8334` switch → `QCS404` CPU (`dwmac-qcom-ethqos`) RGMII RX** path silently drops **90–100% of incoming Ethernet frames containing any of four exact raw byte values: `0x25`, `0x2d`, `0xa5`, `0xad`** — all four combinations of **`RXD[2:0]: 101 → 010`** on the rising→falling RGMII clock edge (`RXD[3]` don't-care), while their edge-reversed counterparts (`0x52`, `0xd2`, `0x5a`, `0xda`) pass normally.
 
-Swapping the external LAN and WAN Ethernet cables did not change the behavior; traffic passed through both external ports cleanly when hardware-switched port-to-port, while traffic from *either* port into the router's CPU hit the exact same drops. A 30-second cold power-cycle fixed it completely (0% loss across all byte patterns, downstream port restored from 100 Mb/s to 1000 Mb/s, and a stalled OTA update immediately completed).
-
-The evidence points to an internal **QCA8334 switch → QCS404 CPU (`dwmac-qcom-ethqos`) RGMII RX** timing/register fault.
+- **Reproduced on latest firmware:** confirmed on both `14150.883.1264` (initial field failure after 6.8 days uptime) and **`14150.883.1377`** (reproduced on demand in 13 seconds with zero reboot).
+- **Exact trigger:** pushing ~1.7 Gbps full-duplex L2 traffic across the `QCA8334` switch between its two RJ45 ports **concurrently** with moderate CPU traffic (`HTTP` + duplex `ICMP`) into the `QCS404` CPU. Running the exact same CPU traffic (plus 86 Mbps UDP) with *no* switch pass-through passes 100% cleanly (`5,000/5,000` ICMP, `450/450` HTTP).
+- **Persistent until cold reboot:** once wedged, the router does **not** reboot and stays persistently broken even after sitting completely idle/cool, and swapping the external LAN/WAN cables does not clear it. Only a ~30-second cold power-cycle restores 0% loss (`3,200/3,200` across all 256 bytes).
 
 ## Hardware & Firmware
 
@@ -15,155 +15,106 @@ The evidence points to an internal **QCA8334 switch → QCS404 CPU (`dwmac-qcom-
 | SoC / Ethernet MAC | Qualcomm `QCS404` (`dwmac-qcom-ethqos`, RGMII) |
 | Ethernet Switch | Qualcomm Atheros `QCA8334` (2 external RJ45 ports + RGMII CPU port) |
 | Mode | Bridge Mode (`system.groupRole: "none"`) |
-| Firmware during fault | `14150.883.1264` (`stable-channel`), uptime `591,046 s` (~6.8d) → `638,585 s` (~7.4d) |
-| Firmware after recovery | `14150.883.1377` (downloaded immediately after cold reboot) |
+| Firmware tested | `14150.883.1264` (original failure) and **`14150.883.1377`** (on-demand repro) |
 
 ## Topology
 
 ```text
-[Upstream Router 192.168.0.1] ── RJ45 Port A ──► [ QCA8334 Switch ] ◄── RJ45 Port B ── [Wired Client B (192.168.0.25)]
+[Upstream Router 192.168.0.1] ── RJ45 Port A ──► [ QCA8334 Switch ] ◄── RJ45 Port B ── [Host B (192.168.0.25)]
        │                                                  ║
        │                                      Internal RGMII bus (RX fault)
        ▼                                                  ║
-[Wired Client A (192.168.0.12)]                    [ QCS404 CPU ]
-   (1000Mb/s Full Duplex)                                 │
+[Host A (192.168.0.12)]                            [ QCS404 CPU ]
+ (1000Mb/s Full Duplex)                                   │
                                         [192.168.0.18 + Nest Wi-Fi AP]
                                                           │
                                                 [Wi-Fi clients / speaker]
 ```
 
-*(Note: In Bridge Mode, `/api/v1/status` reported `system.lan0Link: true` and `wan.ethernetLink: false` both before and after swapping the two RJ45 cables, even though both ports were linked and forwarding L2 frames.)*
+*(In Bridge Mode, `/api/v1/status` reports `system.lan0Link: true` and `wan.ethernetLink: false` regardless of which cable is in LAN vs WAN, even while both RJ45 ports are linked and forwarding L2 frames.)*
 
-## How the Fault Looked
+## 13-Second On-Demand Reproducer (`repro.py`)
 
-- Wi-Fi clients associated to the Nest Wifi AP lost internet (e.g. a Google Home speaker showed `connected: false`, `setup_state: 52` on the Nest Wifi BSSID, and immediately went back to `connected: true`, `setup_state: 60` once it roamed to the upstream router).
-- `curl http://192.168.0.18/api/v1/status` timed out 100% of the time — because `curl` sends `User-Agent: curl/8.5.0`, which contains `'-'` (`0x2d`).
-- Standard `iputils ping 192.168.0.18` failed 100% — because its default payload counts `0x10..0xff` and hits `0x25` and `0x2d`.
-- Any encrypted/random traffic (TLS, HTTPS, DNS, OTA updates) hit one of the bad bytes in nearly every packet and stalled.
+Both scripts in this repo use only Python 3 stdlib and system `ping` (no root required).
 
-## Reproducers & Measurements
+1. Start the TCP partner on **Host B** (wired to the Nest Wifi's second RJ45 port):
+   ```bash
+   python3 repro.py partner --bind 192.168.0.25
+   ```
+2. Run the trigger from **Host A** (wired on the upstream side of the Nest Wifi):
+   ```bash
+   python3 repro.py trigger --router 192.168.0.18 --partner 192.168.0.25
+   ```
+3. Verify the latched fault (works even on days when `int(time.time())` contains `0x2d` by using `-s 14` to omit `iputils`'s 16-byte `struct timeval` timestamp):
+   ```bash
+   python3 probe.py 192.168.0.18
+   ```
 
-All wired tests below were run from a Linux host on the upstream router (`192.168.0.12`, 1000Mb/s Full Duplex) and a second Linux host (`192.168.0.25`, ASIX AX88179 USB 3.0 GbE) plugged directly into the Nest Wifi's other RJ45 port.
+> **Warning:** `repro.py trigger` intentionally wedges the Nest Wifi's internal RGMII RX path into the persistent failure state; a ~30-second cold power-cycle is needed to recover.
 
-### 1. Full-MTU frames pass on `0x00`/`0xaa`, drop 100% on `0x25`
+### Controlled Isolation Matrix (all on `14150.883.1377`)
 
-Control checks from `192.168.0.12` to `192.168.0.1`, `192.168.0.25`, and `192.168.0.30` with `ping -c 8 -s 1472 -p 25` returned **24/24 (0% loss)**.
+Before triggering, baseline health was verified with **3,200 full-MTU (1,518 B) frames (~4.86 MB)** across 12 worst-case SSO patterns plus all 256 byte values: **3,200/3,200 (0.000% loss)**, and 15 idle-to-active EEE wakeup cycles (`0.3 s`–`12 s` idle): **75/75 (0% loss)**.
 
-To the Nest Wifi (`192.168.0.18`):
+| Test on `14150.883.1377` | Switch L2 TCP (`A ↔ B`) | UDP → CPU | HTTP + Duplex ICMP → CPU | Result |
+| --- | --- | --- | --- | --- |
+| Single-var ICMP ramp (50 → 500 pps, 2× 200 pps) | 0 Mbps | 0 Mbps | 4,000/4,000 ICMP | Clean (`10/10` all patterns) |
+| Single-var UDP (25 s) | 0 Mbps | 89 Mbps | — | Clean (`10/10` all patterns) |
+| 5×25s burst stress (no duplex ICMP) | 719/924 Mbps | 219 Mbps | HTTP only (no ICMP flood) | Clean (`10/10` quiet, `120/120` mid-load) |
+| **Control (`PAIR1`, 12.4 s)** | **0 Mbps** | **86 Mbps** | **450/450 HTTP + 5,000/5,000 ICMP** | **Clean (`10/10` all patterns, `up: 286→300 s`)** |
+| **Trigger (`PAIR2`, 13.1 s)** | **859/844 Mbps** | **0 Mbps** | **0/16 HTTP + 8/1,400 ICMP** | **WEDGED persistently (no reboot, `up: 302→672 s+`)** |
+| Combined all-4 (52 s sustained) | 457/500 Mbps | 65 Mbps | 2/68 HTTP + 9/5,400 ICMP | Hung at ~2 s → **hardware watchdog reboot** at 42 s |
 
-| Command (`192.168.0.12` → `192.168.0.18`) | Frame size | Result | Min RTT |
-| --- | ---: | --- | ---: |
-| `ping -c 8 -s 1472 -p 00` | 1,518 B | 8/8 (0% loss) | 1.405 ms |
-| `ping6 -c 8 -s 1400 -p 00` (link-local) | 1,466 B | 8/8 (0% loss) | — |
-| `ping6 -c 8 -s 1400 -p aa` (link-local) | 1,466 B | 8/8 (0% loss) | — |
-| `ping -c 8 -s 1472` (default pattern) | 1,518 B | **0/8 (100% loss)** | — |
-| `ping -c 8 -s 1472 -p 25` | 1,518 B | **0/8 (100% loss)** | — |
-| `ping6 -c 8 -s 1400 -p 25` (link-local) | 1,466 B | **0/8 (100% loss)** | — |
+## Exact Failure Signature (Reproduced Live on `14150.883.1377`)
 
-This rules out the Ethernet cable: both 100BASE-TX (`x^11 + x^9 + 1`) and 1000BASE-T (`x^33 + x^13 + 1`) LFSR-scramble data on the twisted pair, so raw byte values do not exist on copper. Unscrambled 10BASE-T is physically impossible at `1.405 ms` RTT for a 1,518-byte frame (10BASE-T serialization alone takes >= `2.43 ms` round-trip). The bit corruption has to happen on an unscrambled parallel bus (RGMII).
+### 1. Exact 4-Byte Poison Set: `RXD[2:0] = 101 → 010` (`RXD[3]` Don't-Care)
 
-### 2. Single-character HTTP repro (proves RX-only, intra-byte)
+Measured >8 minutes after `PAIR2` stopped (router completely idle, zero reboot) using 3 separate `ping` PIDs × 6 packets at `sz=14` (omitting `struct timeval` so epoch bytes don't interfere, and averaging across 3 PIDs so random ICMP IDs containing `0x25`/`0x2d` don't cause false positives):
 
-Raw TCP HTTP/1.1 requests to `http://192.168.0.18:80/api/v1/status` (5 attempts each; `conn` = TCP handshake succeeded, `200 OK` = full response received):
-
-| Extra header | Request size | Added byte | `conn` | `200 OK` |
-| --- | ---: | --- | :---: | :---: |
-| *(none)* | 70 B | — | 5/5 (2nd run: 2/5) | 5/5 (2/2) |
-| `X: A` | 76 B | `0x41` | 4/5 | 4/4 |
-| `X: ` + 900× `A` | 975 B | `0x41` | 4/5 | 4/4 |
-| `UserAgent: A` | 85 B | — | 4/5 | 4/4 |
-| `X: !` | 76 B | `0x21` | 5/5 | 5/5 |
-| `X: .` | 76 B | `0x2e` | 4/5 | 3/4 |
-| **`User-Agent: A`** | 86 B | **`'-'` (`0x2d`)** | 4/5 | **0/4** |
-| **`X-P: A`** | 78 B | **`'-'` (`0x2d`)** | 4/5 | **0/4** |
-| **`X: -`** | 76 B | **`'-'` (`0x2d`)** | 4/5 | **0/4** |
-| **`X: ` + 40× `A` + `-`** | 116 B | **`'-'` (`0x2d`)** | 4/5 | **0/4** |
-| **`X: %`** | 76 B | **`'%'` (`0x25`)** | 2/5 | **0/2** |
-
-- **Unidirectional (RX only):** Every `200 OK` returned the router's full 1,358-byte HTTP+JSON response intact, even though the response contains multiple `'-'` (`0x2d`) bytes (`Content-Length`, `utf-8`, `stable-channel`, `D2B-A2B-A3Q-I54`).
-- **Intra-byte:** A single `0x2d` dropped the packet regardless of the adjacent bytes (`'r'`, `'X'`, `' '`, `'A'` before it; `'A'`, `'P'`, `'\r'` after it).
-- The ~10–20% loss on TCP SYNs and safe pings matches the chance that random header fields (ephemeral port, TCP seq/ack, IP ID, checksum, or FCS) contain one of the poison bytes.
-
-### 3. 2D byte sweep & RGMII nibble transitions
-
-Row/column group sweep across `0x00–0xff` (`ping -c 6 -s 56 -p <pat> 192.168.0.18`), then per-byte checks on the failing rows × columns (packets received out of 6):
-
-| High \ Low | `_5` (`0101`) | `_8` (`1000`) | `_b` (`1011`) | `_d` (`1101`) | `_e` (`1110`) |
-| --- | :---: | :---: | :---: | :---: | :---: |
-| `0x2_` (`0010`) | **0/6** | 2/6 | 5/6 | **0/6** | 3/6 |
-| `0x3_` (`0011`) | **0/6** | 5/6 | 6/6 | 3/6 | 4/6 |
-| `0x4_` (`0100`) | 5/6 | 2/6 | **1/6** | 5/6 | 5/6 |
-| `0x6_` (`0110`) | 5/6 | 6/6 | 5/6 | 6/6 | 4/6 |
-| `0x8_` (`1000`) | 3/6 | 6/6 | 3/6 | 4/6 | 5/6 |
-| `0xa_` (`1010`) | **0/6** | 5/6 | 4/6 | 2/6 | 5/6 |
-| `0xd_` (`1101`) | 4/6 | 5/6 | 6/6 | 5/6 | 4/6 |
-| `0xe_` (`1110`) | 6/6 | 4/6 | 3/6 | 5/6 | 6/6 |
-| `0xf_` (`1111`) | 5/6 | 5/6 | 5/6 | 5/6 | 5/6 |
-
-- Zero-transition bytes (`00, 11, 22, …, ff`): **66/80 (82.5% pass)**.
-- In RGMII DDR mode, the low nibble `B[3:0]` is clocked on the rising edge of `RXC` and the high nibble `B[7:4]` on the falling edge:
-
-| Poison byte | Rising `RXD[3:0]` | Falling `RXD[3:0]` | Pass rate | Reversed nibbles | Reversed pass rate |
+| Poison byte | Rising `RXD[3:0]` | Falling `RXD[3:0]` | Multi-PID pass | Reversed nibbles (`010 → 101`) | Reversed pass |
 | :---: | :---: | :---: | :---: | :---: | :---: |
-| `0x25` | `0101` | `0010` | **0/6** | `0x52` (`0010 → 0101`) | 4/5 |
-| `0x2d` | `1101` | `0010` | **0/6** | `0xd2` (`0010 → 1101`) | 5/5 |
-| `0x35` | `0101` | `0011` | **0/6** | `0x53` (`0011 → 0101`) | 6/6 *(row `0x5_`)* |
-| `0xa5` | `0101` | `1010` | **0/6** | `0x5a` (`1010 → 0101`) | 6/6 *(row `0x5_`)* |
+| **`0x25`** | `0 1 0 1` | `0 0 1 0` | **1/18 (6%)** | `0x52` (`0010 → 0101`) | **16/18 (89%)** |
+| **`0x2d`** | `1 1 0 1` | `0 0 1 0` | **0/18 (0%)** | `0xd2` (`0010 → 1101`) | **17/18 (94%)** |
+| **`0xa5`** | `0 1 0 1` | `1 0 1 0` | **2/18 (11%)** | `0x5a` (`1010 → 0101`) | **16/18 (89%)** |
+| **`0xad`** | `1 1 0 1` | `1 0 1 0` | **1/18 (6%)** | `0xda` (`1010 → 1101`) | **14/18 (78%)** |
+| *(baseline)* `0x00` | `0 0 0 0` | `0 0 0 0` | 15/18 (83%) | — | — |
+| *(weak)* `0x4b` | `1 0 1 1` | `0 1 0 0` | 6/18 (33%) | `0xb4` (`0100 → 1011`) | 6/6 (100%) |
 
-All four `0/6` bytes share the exact rising→falling transition **`RXD[2]: 1→0` with `RXD[1]: 0→1`** (and `RXD[0]=1` on the rising edge). Reversing the edge order restores normal delivery — characteristic of falling-edge RGMII RX setup/hold skew or simultaneous-switching crosstalk on `RXD[2]`/`RXD[1]`.
+- In RGMII DDR mode, low nibble `B[3:0]` clocks on rising `RXC` and high nibble `B[7:4]` clocks on falling `RXC`.
+- All four failing bytes are the exact 4 combinations of `RXD[3]` (`0→0`, `1→0`, `0→1`, `1→1`) where the three adjacent traces **`RXD[2:0]` transition `101 → 010`** on the falling clock edge — i.e., **center victim `RXD[1]` rising (`0→1`) while both flanking aggressors `RXD[2]` and `RXD[0]` fall (`1→0`) simultaneously** (textbook worst-case odd-mode capacitive crosstalk slowing `RXD[1]`'s rising edge past the falling-edge setup window when the RGMII RX DLL/delay is miscalibrated).
+- The exact same fault appears identically from **Host B** (`192.168.0.25`, opposite RJ45 port): `sz=14` `00: 9/10`, `52: 8/10`, `d2: 8/10`, `5a: 7/10` vs **`25: 0/10`**, **`2d: 0/10`**, **`a5: 0/10`** — while Host B ↔ Upstream Router (`192.168.0.1`) pass-through stays **10/10 (0% loss)** on `1472 B -p 25`.
 
-### 4. Isolating the fault to the internal QCA8334 → QCS404 RGMII bus
+### 2. Single-Byte HTTP Reproducer (Proves Unidirectional RX-Only Fault)
 
-1. **Wi-Fi to CPU was clean:** A Wi-Fi client directly associated to the Nest Wifi AP got `10/10 (0% loss)` pinging `192.168.0.18`, while pinging `192.168.0.1` across the Nest Wifi's Ethernet uplink suffered 70–100% loss.
-2. **Swapping LAN and WAN cables (without rebooting, uptime continuous at `638,410 s`):**
-   - Client B (`192.168.0.25`) logged Ethernet carrier loss and recovery during the 14-second swap, confirming direct attachment to one of the Nest Wifi's ports.
-   - **Both** `192.168.0.12 → 192.168.0.18` and `192.168.0.25 → 192.168.0.18` still dropped **100%** of `56B`, `1472B`, `-p 25`, and `-p 2d` pings, and `curl` still timed out.
-   - **Port-to-port pass-through** (`192.168.0.25 ↔ 192.168.0.1` / `192.168.0.12`, switched inside the QCA8334 without hitting the CPU RGMII link) did **not** hit the 100% poison-byte drop (`50/50` on `-p 2d`, `50/50` on default `1472B`, `48/50` on `-p 25`). Client B's port had, however, downgraded to `100 Mb/s` with intermittent burst loss (`0–27%` at 1,472 B).
+Measured on the live reproduced fault (`14150.883.1377`, `uptime: 663–672 s`, from Host B → `192.168.0.18:80/api/v1/status`):
 
-### 5. Cold power-cycle recovery & 56-hour follow-up
+| Request variant | Added byte | TCP `conn` | HTTP `200 OK` |
+| --- | --- | :---: | :---: |
+| Minimal `GET /api/v1/status` (70 B) | — | 4/5 | **4/4** |
+| `X: ` + 900× `'A'` (975 B) | `0x41` | 5/5 | **3/5** |
+| `UserAgent: A` (85 B, no hyphen) | — | 4/5 | **4/4** |
+| **`User-Agent: A` (86 B)** | **`'-'` (`0x2d`)** | 4/5 | **0/4 (100% drop)** |
+| **`X: -` (76 B)** | **`'-'` (`0x2d`)** | 5/5 | **0/5 (100% drop)** |
+| **`X: %` (76 B)** | **`'%'` (`0x25`)** | 5/5 | **0/5 (100% drop)** |
 
-After unplugging power for ~30 seconds:
+- **Strictly unidirectional (RX only):** Every `200 OK` returns the router's full 1,358-byte HTTP+JSON response intact even though it contains multiple `'-'` (`0x2d`) bytes (`Content-Length`, `utf-8`, `stable-channel`, `D2B-A2B-A3Q-I54`).
+- **Why copper cabling is ruled out:** Both 100BASE-TX (`x^11 + x^9 + 1`) and 1000BASE-T (`x^33 + x^13 + 1`) LFSR-scramble data on twisted-pair copper, and `1.405 ms` min RTT for a 1,518-byte frame (`-s 1472 -p 00` on Dec 22) is physically impossible on unscrambled 10BASE-T (≥ `2.43 ms` serialization alone).
+- **Why `curl` and TLS fail:** `curl` sends `User-Agent: curl/...` (contains `'-'` = `0x2d`), and any encrypted TLS/DNS/OTA packet contains random bytes across `0x00–0xff`, hitting one of `{0x25, 0x2d, 0xa5, 0xad}` with probability `1 - (252/256)^N` (>99% by 300 bytes).
 
-| Test | Before power-cycle (`14150.883.1264`) | After cold boot (`uptime 52–202 s`) | 56 h later on `14150.883.1377` (`uptime 201,407 s`) |
-| --- | --- | --- | --- |
-| `curl /api/v1/status` | Timeout | `200 OK` | `200 OK` |
-| `192.168.0.12 → 192.168.0.18` (`-p 25`, `-p 2d`) | 0/10 (100% loss) | 10/10 (0% loss) | 10/10 (0% loss) |
-| `192.168.0.12 → 192.168.0.18` (`-p 35`, `-p a5`, `def`, `IPv6 -p 25`) | 0/10 (100% loss) | 10/10 (0% loss) | — |
-| `192.168.0.25 → 192.168.0.18` (`56B`, `-p 25`, `-p 00`) | 0/10 on `56B`/`-p 25` | 10/10 (0% loss) | — |
-| Downstream port (`192.168.0.25`) | `100 Mb/s`, burst drops | `1000 Mb/s`, 30/30 (0% loss) | — |
-| OTA update (`14150.883.1377`) | Stuck `idle` (`0.0.0.0`) | Downloaded 100% immediately | Running `14150.883.1377` |
+### 3. Bonus Diagnostic Gotcha: Unix Epoch `0x2d` Timestamp in Linux `ping`
 
-## Reproducer Script
+On Dec 25, 2026 (`03:43 UTC`), `int(time.time()) = 0x6b2de675` happened to contain `0x2d` in byte 2. Because `iputils ping` writes a 16-byte `struct timeval` at payload offset 0 whenever `size >= 16` (overwriting `-p 00`), `ping -s 8 -p 00` passed **10/10** while `ping -s 16 -p 00` immediately collapsed to **1/10**! `probe.py` therefore defaults to `-s 14` (`< 16`) so pattern tests are immune to the current Unix timestamp.
 
-`probe.py` (Python 3 stdlib only, no dependencies) runs the same checks against any Nest Wifi / Google Wifi router:
+## Additional Isolation Facts (Dec 21–22 Original Incident)
 
-```bash
-# Quick check: /api/v1/status (normal + hyphen-free), poison-byte pings, and HTTP single-char test
-python3 probe.py 192.168.0.18
+- **Wi-Fi ingress was clean:** A Wi-Fi client directly on the Nest Wifi AP got `10/10 (0% loss)` pinging `192.168.0.18`, while pinging `192.168.0.1` through the Nest Wifi's Ethernet uplink suffered 70–100% loss. A Google Home speaker on the Nest Wifi AP showed `connected: false`, `setup_state: 52` and immediately recovered (`connected: true`, `setup_state: 60`) after roaming to the upstream router.
+- **Swapping LAN and WAN cables (without rebooting, `uptime: 638,410 s`) did not fix it:** both RJ45 ports hit the exact same 100% drops into `192.168.0.18`, proving the fault sits on the single shared internal `QCA8334 ↔ QCS404` RGMII CPU bus.
+- **Cold power-cycle (30 s unplugged) completely clears it:** restored `0%` loss across all 256 bytes, restored Host B's port from `100 Mb/s` back to `1000 Mb/s`, and unblocked the stalled `14150.883.1377` OTA download.
 
-# Include a full 16x16 row/column byte sweep (requires iputils ping with -p on Linux/macOS)
-python3 probe.py 192.168.0.18 --sweep
-```
+## Likely Mechanism for Engineering Investigation
 
-## Reproduction Attempts on `14150.883.1377` (Day 2.3)
+The `PAIR1` vs `PAIR2` trigger shows that **CPU-only load (`86 Mbps UDP + 450 HTTP + 5,000 duplex ICMP`) never wedges the link**, whereas **simultaneous ~1.7 Gbps `QCA8334` L2 switching + concurrent `QCS404` RGMII duplex traffic** wedges it in <13 seconds (and adding UDP pushes it into a full ~42-second hardware watchdog reboot).
 
-At `uptime: 201,782–202,602 s` (~56 hours on `14150.883.1377`), I tried to trigger the fault on demand:
-
-1. **RGMII SSN + switch load / thermal stress (5 cycles, ~2.5 min):**
-   - Pushed **~1.64 Gbps full-duplex** (`719 Mbps TX / 924 Mbps RX`, ~30 GB total) filled with `0x25 0x2d 0x35 0xa5` between `192.168.0.12` and `192.168.0.25` across the `QCA8334` switch, simultaneously with **219 Mbps** of `0x25 0x2d 0x35 0xa5` UDP + concurrent HTTP requests directly into `192.168.0.18` (`QCS404`).
-   - Quiet probes after all 5 cycles: **10/10 (0% loss)** on `0x00`, `0x25`, `0x2d`, `0x35`, `0xa5`.
-   - Mid-load differential check (~1.6 Gbps switch load + ~40 Mbps RGMII SSN running concurrently): **20/20 (0% loss)** on `0x00`, `0x25`, `0x2d`, `0x35`, `0xa5`, and default payload (**120/120**). Client B stayed locked at `1000 Mb/s` with `0` link flaps and `0` RX/TX errors.
-2. **Downstream RJ45 carrier drop / re-link (47 seconds down):**
-   - Cycled Client B's USB Ethernet adapter off/on the Nest Wifi port (47 s carrier down, then re-linked at `1000 Mb/s`).
-   - Result: **10/10 (0% loss)** on `def`, `0x00`, `0x25`, `0x2d`, `0x35`, `0xa5` from both sides, `curl /api/v1/status` `200 OK`.
-3. **Historical log clue (pre-reboot on `14150.883.1264`):**
-   - Client B's NetworkManager logs from the original 6.8-day run showed an unprompted double Ethernet carrier reconnect on **Dec 18 at 01:20:37 and 01:20:41** while the Nest Wifi itself did not reboot — consistent with a spontaneous `QCA8334` switch/PHY hiccup rather than continuous load.
-
-## Open Questions / Hypotheses
-
-Since stock Nest Wifi firmware is locked down (no shell, `ethtool -S`, or MDIO register dump) and short-term load/heat/SSN did not trigger it on `14150.883.1377`, the remaining candidates are:
-
-1. **Spontaneous runtime RGMII RX DLL / delay register corruption or `QCA8334` switch/PHY reset event** — consistent with the unprompted Dec 18 carrier flap, the downstream port getting stuck at `100 Mb/s` until cold reboot, and zero drops under 1.64 Gbps + 219 Mbps SSN stress when healthy.
-2. **Multi-day thermal/clock drift** (past ~5–7 days) or a bug specific to `14150.883.1264` that was patched in `14150.883.1377`.
-
-I will update this repo if it recurs on `14150.883.1377`.
+Likely suspects inside the `QCS404` (`dwmac-qcom-ethqos`) ↔ `QCA8334` subsystem:
+1. **RGMII `ethqos` DMA/TX-timeout recovery or `QCA8334` flow-control/buffer stall** triggering a partial MAC/DMA reset (`stmmac_reset_subtask` / `ethqos_dll_configure`) that leaves the `QCS404` `SDCC_DLL_CONFIG` / `PRG_RCLK_DLY` RX clock-delay miscalibrated while `QCA8334` keeps clocking `RXC`.
+2. **Simultaneous peak switching current / rail droop** across the `QCA8334` + `QCS404` during full-duplex 1.7 Gbps switching + RGMII CPU traffic causing the `ethqos` RGMII DLL to lose lock and latch into a skewed phase until cold reset.

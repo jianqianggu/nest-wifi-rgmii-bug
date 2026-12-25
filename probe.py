@@ -2,6 +2,9 @@
 """Diagnostic probe for unidirectional RGMII RX byte-pattern drops on Nest Wifi (H2D / MISTRAL).
 
 Uses only the Python standard library and the system `ping` binary.
+Note: Uses `-s 14` (< 16 bytes) by default for pattern checks so Linux `iputils ping`
+does NOT overwrite payload bytes 0..15 with `struct timeval` (whose Unix epoch bytes can
+themselves contain `0x25`/`0x2d`/`0xa5`/`0xad`, e.g. `0x6b2de675` on 2026-12-25).
 """
 
 from __future__ import annotations
@@ -13,18 +16,23 @@ import re
 import socket
 import subprocess
 import sys
+import time
 
 
 POISON_PATTERNS = [
-    ("def", "default iputils/BSD payload"),
     ("00", "all-zero baseline"),
     ("41", "ASCII 'A' baseline"),
     ("25", "poison 0x25 (0101 -> 0010)"),
-    ("2d", "poison 0x2d (1101 -> 0010)"),
-    ("35", "poison 0x35 (0101 -> 0011)"),
-    ("a5", "poison 0xa5 (0101 -> 1010)"),
     ("52", "reversed 0x52 (0010 -> 0101)"),
+    ("2d", "poison 0x2d (1101 -> 0010)"),
     ("d2", "reversed 0xd2 (0010 -> 1101)"),
+    ("a5", "poison 0xa5 (0101 -> 1010)"),
+    ("5a", "reversed 0x5a (1010 -> 0101)"),
+    ("ad", "poison 0xad (1101 -> 1010)"),
+    ("da", "reversed 0xda (1010 -> 1101)"),
+    ("4b", "weak 0x4b (1011 -> 0100)"),
+    ("35", "0x35 (0101 -> 0011)"),
+    ("def", "default iputils/BSD payload"),
 ]
 
 
@@ -36,7 +44,7 @@ def run_ping(host: str, count: int, size: int, pattern: str | None, interface: s
         if interface:
             cmd += ["-b", interface]
     else:
-        cmd += ["-i", "0.1", "-W", "1"]
+        cmd += ["-i", "0.06", "-W", "1"]
         if interface:
             cmd += ["-I", interface]
     if pattern and pattern != "def":
@@ -84,7 +92,7 @@ def raw_http_get(host: str, extra_header: bytes = b"", timeout: float = 1.5) -> 
 
 def fetch_status(host: str) -> None:
     print("=== /api/v1/status (raw TCP, no '-' in request) ===")
-    for attempt in range(3):
+    for _ in range(5):
         conn, ok, raw = raw_http_get(host, timeout=2.5)
         if ok and b"\r\n\r\n" in raw:
             body = raw.split(b"\r\n\r\n", 1)[1].decode("utf-8", "replace")
@@ -102,7 +110,7 @@ def fetch_status(host: str) -> None:
             except json.JSONDecodeError:
                 print("  200 OK received, but JSON parse failed.")
                 return
-    print("  Failed to retrieve /api/v1/status after 3 attempts.")
+    print("  Failed to retrieve /api/v1/status after 5 attempts.")
 
 
 def run_http_char_tests(host: str, trials: int) -> None:
@@ -128,39 +136,45 @@ def run_http_char_tests(host: str, trials: int) -> None:
 
 
 def run_icmp_patterns(host: str, count: int, size: int, interface: str | None) -> None:
-    print(f"\n=== ICMP Pattern Checks (size={size}B, count={count}) ===")
+    epoch_hex = f"0x{int(time.time()):08x}"
+    ts_note = "no struct timeval timestamp" if size < 16 else f"includes timeval={epoch_hex}"
+    print(f"\n=== ICMP Pattern Checks (size={size}B [{ts_note}], count={count}) ===")
     for pat, desc in POISON_PATTERNS:
         tx, rx, rtt = run_ping(host, count, size, pat, interface)
         print(f"  pat={pat:<4} ({desc:<28}): {rx:>2}/{tx:<2}  rtt={rtt}")
 
 
-def run_2d_sweep(host: str, count: int, interface: str | None) -> None:
-    print(f"\n=== 2D Byte Group Sweep (size=56B, count={count}) ===")
+def run_2d_sweep(host: str, count: int, size: int, interface: str | None) -> None:
+    print(f"\n=== Multi-PID 2D Byte Sweep (size={size}B, count={count} x 2 PIDs) ===")
     bad_rows = []
     for hi in range(16):
         pat = "".join(f"{hi:x}{lo:x}" for lo in range(16))
-        tx, rx, _ = run_ping(host, count, 56, pat, interface)
+        tx1, rx1, _ = run_ping(host, count, size, pat, interface)
+        tx2, rx2, _ = run_ping(host, count, size, pat, interface)
+        rx, tx = rx1 + rx2, tx1 + tx2
         print(f"  row 0x{hi:x}_: {rx}/{tx}")
-        if rx <= count // 2:
+        if rx <= tx // 2:
             bad_rows.append(hi)
 
     bad_cols = []
     for lo in range(16):
         pat = "".join(f"{hi:x}{lo:x}" for hi in range(16))
-        tx, rx, _ = run_ping(host, count, 56, pat, interface)
+        tx1, rx1, _ = run_ping(host, count, size, pat, interface)
+        tx2, rx2, _ = run_ping(host, count, size, pat, interface)
+        rx, tx = rx1 + rx2, tx1 + tx2
         print(f"  col 0x_{lo:x}: {rx}/{tx}")
-        if rx <= count // 2:
+        if rx <= tx // 2:
             bad_cols.append(lo)
 
     if bad_rows and bad_cols:
-        print("\n=== Intersection Matrix (bad rows x bad cols) ===")
-        header = "       " + "  ".join(f"_{lo:x} " for lo in bad_cols)
+        print("\n=== Intersection Matrix (bad rows x bad cols, 3 PIDs each) ===")
+        header = "       " + "  ".join(f"_{lo:x}  " for lo in bad_cols)
         print(header)
         for hi in bad_rows:
             cells = []
             for lo in bad_cols:
-                tx, rx, _ = run_ping(host, count, 56, f"{hi:x}{lo:x}", interface)
-                cells.append(f"{rx}/{tx}")
+                rxs = [run_ping(host, count, size, f"{hi:x}{lo:x}", interface)[1] for _ in range(3)]
+                cells.append(f"{sum(rxs):>2}/{count * 3}")
             print(f"  0x{hi:x}_: " + "  ".join(cells))
     else:
         print("\n  No degraded byte rows/columns detected.")
@@ -172,7 +186,13 @@ def main() -> int:
     )
     parser.add_argument("host", help="IP address of the Nest Wifi router (e.g. 192.168.0.18)")
     parser.add_argument("-c", "--count", type=int, default=8, help="ICMP echo count per pattern (default: 8)")
-    parser.add_argument("-s", "--size", type=int, default=1472, help="ICMP payload size in bytes (default: 1472)")
+    parser.add_argument(
+        "-s",
+        "--size",
+        type=int,
+        default=14,
+        help="ICMP payload size in bytes (default: 14 to avoid iputils 16-byte timestamp; pass 1472 for full MTU)",
+    )
     parser.add_argument("-I", "--interface", help="Optional source network interface")
     parser.add_argument("--http-trials", type=int, default=4, help="Trials per HTTP header case (default: 4)")
     parser.add_argument("--sweep", action="store_true", help="Also run 16-row + 16-col 2D byte sweep")
@@ -182,7 +202,7 @@ def main() -> int:
     run_icmp_patterns(args.host, args.count, args.size, args.interface)
     run_http_char_tests(args.host, args.http_trials)
     if args.sweep:
-        run_2d_sweep(args.host, min(args.count, 6), args.interface)
+        run_2d_sweep(args.host, min(args.count, 6), args.size, args.interface)
     return 0
 
 
