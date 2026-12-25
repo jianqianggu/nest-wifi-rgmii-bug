@@ -145,11 +145,25 @@ python3 probe.py 192.168.0.18
 python3 probe.py 192.168.0.18 --sweep
 ```
 
+## Reproduction Attempts on `14150.883.1377` (Day 2.3)
+
+At `uptime: 201,782–202,602 s` (~56 hours on `14150.883.1377`), I tried to trigger the fault on demand:
+
+1. **RGMII SSN + switch load / thermal stress (5 cycles, ~2.5 min):**
+   - Pushed **~1.64 Gbps full-duplex** (`719 Mbps TX / 924 Mbps RX`, ~30 GB total) filled with `0x25 0x2d 0x35 0xa5` between `192.168.0.12` and `192.168.0.25` across the `QCA8334` switch, simultaneously with **219 Mbps** of `0x25 0x2d 0x35 0xa5` UDP + concurrent HTTP requests directly into `192.168.0.18` (`QCS404`).
+   - Quiet probes after all 5 cycles: **10/10 (0% loss)** on `0x00`, `0x25`, `0x2d`, `0x35`, `0xa5`.
+   - Mid-load differential check (~1.6 Gbps switch load + ~40 Mbps RGMII SSN running concurrently): **20/20 (0% loss)** on `0x00`, `0x25`, `0x2d`, `0x35`, `0xa5`, and default payload (**120/120**). Client B stayed locked at `1000 Mb/s` with `0` link flaps and `0` RX/TX errors.
+2. **Downstream RJ45 carrier drop / re-link (47 seconds down):**
+   - Cycled Client B's USB Ethernet adapter off/on the Nest Wifi port (47 s carrier down, then re-linked at `1000 Mb/s`).
+   - Result: **10/10 (0% loss)** on `def`, `0x00`, `0x25`, `0x2d`, `0x35`, `0xa5` from both sides, `curl /api/v1/status` `200 OK`.
+3. **Historical log clue (pre-reboot on `14150.883.1264`):**
+   - Client B's NetworkManager logs from the original 6.8-day run showed an unprompted double Ethernet carrier reconnect on **Dec 18 at 01:20:37 and 01:20:41** while the Nest Wifi itself did not reboot — consistent with a spontaneous `QCA8334` switch/PHY hiccup rather than continuous load.
+
 ## Open Questions / Hypotheses
 
-Since stock Nest Wifi firmware is locked down (no shell, `ethtool -S`, or MDIO register dump), two root causes fit the data:
+Since stock Nest Wifi firmware is locked down (no shell, `ethtool -S`, or MDIO register dump) and short-term load/heat/SSN did not trigger it on `14150.883.1377`, the remaining candidates are:
 
-1. **Runtime RGMII RX DLL / delay register corruption or misconfiguration** between `QCS404` (`dwmac-qcom-ethqos`) and `QCA8334` — e.g., triggered by an EEE/LPI or link-state transition (which could also explain the downstream QCA8334 port getting stuck at 100 Mb/s until cold boot).
-2. **Borderline hardware/thermal RGMII RX eye margin** on this unit that only fails after multi-day thermal soak and temporarily re-locks cleanly on a cold boot.
+1. **Spontaneous runtime RGMII RX DLL / delay register corruption or `QCA8334` switch/PHY reset event** — consistent with the unprompted Dec 18 carrier flap, the downstream port getting stuck at `100 Mb/s` until cold reboot, and zero drops under 1.64 Gbps + 219 Mbps SSN stress when healthy.
+2. **Multi-day thermal/clock drift** (past ~5–7 days) or a bug specific to `14150.883.1264` that was patched in `14150.883.1377`.
 
 I will update this repo if it recurs on `14150.883.1377`.
